@@ -10,9 +10,14 @@ umask 022
 
 RUNTIME_DIR="${PRISM_RUNTIME_DIR:-/var/run/prism}"
 LOCK_FILE="${PRISM_LOCK_FILE:-/var/lock/prism.lock}"
+FW4_LOCK_FILE="${PRISM_FW4_LOCK_FILE:-/var/run/fw4.lock}"
 POSTUP_LOCK_FILE="${PRISM_POSTUP_LOCK_FILE:-/var/lock/prism-postup.lock}"
+FWH_WAIT_LOCK_FILE="${PRISM_FWH_WAIT_LOCK_FILE:-/var/lock/prism-fwheal-wait.lock}"
+FWH_RUN_LOCK_FILE="${PRISM_FWH_RUN_LOCK_FILE:-/var/lock/prism-fwheal-run.lock}"
+POSTUP_PID_FILE="${PRISM_POSTUP_PID_FILE:-$RUNTIME_DIR/postup.pid}"
 APPLIED_STATE_FILE="$RUNTIME_DIR/applied.state"
 FW4_NFT_DIR="${PRISM_FW4_NFT_DIR:-/usr/share/nftables.d/chain-pre}"
+FW4_INCLUDE_SCRIPT="/usr/libexec/prism/fw4-include.sh"
 MEM_TOOL="/usr/libexec/prism/prism-mem"
 FWMARK_HEX="0x162"
 FWMARK_MASK="0xffffffff"
@@ -115,23 +120,68 @@ probe_core_version() {
 	printf '%s\n' "$line"
 }
 
+short_sleep() {
+	sleep 0.2 2>/dev/null || sleep 1
+}
+
+# Global DAG lock order invariant: prism.lock (FD 8) -> fw4.lock (FD 7).
+# Never acquire prism.lock while holding fw4.lock.
 with_lock() {
-	mkdir -p /var/lock
+	mkdir -p "$(dirname "$LOCK_FILE")"
 	exec 8>"$LOCK_FILE"
 	local _wait=0
 	while ! flock -n 8; do
 		_wait=$((_wait + 1))
-		if [ "$_wait" -ge 15 ]; then
+		if [ "$_wait" -ge 75 ]; then
 			exec 8>&- 2>/dev/null || true
 			return 1
 		fi
-		sleep 1
+		short_sleep
 	done
 	"$@"
 	local rc=$?
 	flock -u 8 2>/dev/null || true
 	exec 8>&- 2>/dev/null || true
 	return "$rc"
+}
+
+with_fw4_lock() {
+	mkdir -p "$(dirname "$FW4_LOCK_FILE")"
+	exec 7>"$FW4_LOCK_FILE"
+	local _fwait=0
+	while ! flock -n 7; do
+		_fwait=$((_fwait + 1))
+		if [ "$_fwait" -ge 75 ]; then
+			exec 7>&- 2>/dev/null || true
+			return 1
+		fi
+		short_sleep
+	done
+	"$@"
+	local _frc=$?
+	flock -u 7 2>/dev/null || true
+	exec 7>&- 2>/dev/null || true
+	return "$_frc"
+}
+
+ensure_fw4_include_entry() {
+	command -v uci >/dev/null 2>&1 || return 0
+	[ -f /etc/config/firewall ] || return 0
+	if [ "$(uci -q get firewall.prism 2>/dev/null || true)" = "include" ] && \
+	   [ "$(uci -q get firewall.prism.type 2>/dev/null || true)" = "script" ] && \
+	   [ "$(uci -q get firewall.prism.path 2>/dev/null || true)" = "$FW4_INCLUDE_SCRIPT" ] && \
+	   [ "$(uci -q get firewall.prism.fw4_compatible 2>/dev/null || true)" = "1" ]; then
+		return 0
+	fi
+	uci -q batch <<EOF >/dev/null 2>&1 || true
+delete firewall.prism
+set firewall.prism=include
+set firewall.prism.type='script'
+set firewall.prism.path='${FW4_INCLUDE_SCRIPT}'
+set firewall.prism.fw4_compatible='1'
+commit firewall
+EOF
+	return 0
 }
 
 find_npu_tun_sysfs() {
@@ -187,6 +237,11 @@ load_uci_cfg() {
 	config_get CFG_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
 	config_get CFG_GH_CHANNEL config github_channel "stable"
 	config_get CFG_GH_PROXY config github_proxy ""
+	config_get CFG_UI_TYPE config ui_type "metacubexd"
+	case "$CFG_UI_TYPE" in
+		zashboard) ;;
+		*) CFG_UI_TYPE="metacubexd" ;;
+	esac
 	config_get CFG_PLUGIN_REPO config plugin_repo ""
 	config_get CFG_STORAGE config storage_dir "/etc/prism"
 	config_get CFG_RSVD_MEM config use_reserved_mem "1"
@@ -356,12 +411,56 @@ EOF
 	fi
 }
 
+strip_ui_fonts() {
+	local dir="${1:-}"
+	[ -d "$dir" ] || return 0
+	find "$dir" -type f \( \
+		-name '*.woff2' -o -name '*.WOFF2' \
+		-o -name '*.woff' -o -name '*.WOFF' \
+		-o -name '*.ttf' -o -name '*.TTF' \
+		-o -name '*.otf' -o -name '*.OTF' \
+	\) -exec rm -f {} \; 2>/dev/null || true
+}
+
+resolve_ui_url() {
+	local ui_type="${1:-$CFG_UI_TYPE}" proxy="${2:-$CFG_GH_PROXY}" base_url
+	case "$ui_type" in
+		zashboard)
+			base_url="https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip"
+			;;
+		*)
+			base_url="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
+			;;
+	esac
+	apply_github_proxy "$proxy" "$base_url"
+}
+
+profile_uses_geosite() {
+	local f="${1:-$CFG_PROFILE}"
+	[ -s "$f" ] || return 1
+	grep -v '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eiq '(geosite:|geosite,)'
+}
+
 hydrate_reserved_mem() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/profiles" "$CFG_STORAGE/core" "$CFG_STORAGE/store" "$CFG_STORAGE/ui" "$CFG_STORAGE/geodata"
 
 	[ -L "$RUNTIME_DIR/ui" ] || rm -rf "$RUNTIME_DIR/ui" 2>/dev/null || true
 	ln -sfn "$CFG_STORAGE/ui" "$RUNTIME_DIR/ui"
+	strip_ui_fonts "$CFG_STORAGE/ui"
+
+	if [ ! -s "$CFG_STORAGE/geodata/geoip.metadb" ] && [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ]; then
+		mv -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$CFG_STORAGE/geodata/geoip.metadb" 2>/dev/null || true
+	fi
+	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ]; then
+		rm -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
+	fi
+	if [ ! -s "$CFG_STORAGE/geodata/GeoSite.dat" ] && [ -s "$CFG_STORAGE/geodata/geosite.dat" ]; then
+		mv -f "$CFG_STORAGE/geodata/geosite.dat" "$CFG_STORAGE/geodata/GeoSite.dat" 2>/dev/null || true
+	fi
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ]; then
+		rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
+	fi
 
 	local gf base
 	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
@@ -398,11 +497,17 @@ hydrate_reserved_mem() {
 flush_reserved_mem() {
 	load_uci_cfg
 	mkdir -p "$CFG_STORAGE/store" "$CFG_STORAGE/geodata"
+	strip_ui_fonts "$CFG_STORAGE/ui"
 
 	local rf base
 	for rf in "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat; do
 		[ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] || continue
 		base="$(basename "$rf")"
+		case "$base" in
+			geoip.dat|GeoIP.dat|geoip-lite.metadb|ASN.mmdb|GeoLite2-ASN.mmdb)
+				[ "$CFG_OVERRIDE" = "1" ] && continue
+				;;
+		esac
 		cp -f "$rf" "$CFG_STORAGE/geodata/$base.tmp" && mv -f "$CFG_STORAGE/geodata/$base.tmp" "$CFG_STORAGE/geodata/$base"
 		ln -sfn "$CFG_STORAGE/geodata/$base" "$rf"
 	done
@@ -479,7 +584,8 @@ write_runtime_yaml_to() {
 	if [ -n "$CFG_GH_PROXY" ]; then
 		gh_pfx="${CFG_GH_PROXY%/}/"
 	fi
-	local ui_url="${gh_pfx}https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
+	local ui_url
+	ui_url="$(resolve_ui_url "$CFG_UI_TYPE" "$CFG_GH_PROXY")"
 
 	local out="${dst_yaml}.next.$$"
 	local log_lvl="warning"
@@ -501,6 +607,7 @@ log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
+geodata-mode: false
 external-controller: 0.0.0.0:${CFG_CTRL_PORT}
 external-ui: ui
 external-ui-url: "${ui_url}"
@@ -591,7 +698,8 @@ EOF
 	fi
 
 	local has_geosite=0
-	if [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ] || [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		has_geosite=1
 	fi
 
@@ -675,6 +783,7 @@ EOF
 			    key == "routing-mark" || key == "interface-name" || key == "external-controller" || key == "secret" ||
 			    key == "external-ui" || key == "external-ui-url" || key == "external-ui-name" ||
 			    key == "external-controller-cors" || key == "geox-url" ||
+			    key == "geodata-mode" || key == "geo-auto-update" ||
 			    key == "profile" || key == "tun" || key == "sniffer" || key == "dns") {
 				skip = 1
 				next
@@ -801,26 +910,6 @@ sync_sub_cron() {
 	return 0
 }
 
-cleanup_fw4_chain_rules() {
-	local chain="$1" h
-	nft list chain inet fw4 "$chain" >/dev/null 2>&1 || return 0
-	for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | \
-		awk '/prism_tun_accept/ { for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1) }'); do
-		case "$h" in
-			''|*[!0-9]*) continue ;;
-		esac
-		nft delete rule inet fw4 "$chain" handle "$h" 2>/dev/null || true
-	done
-	return 0
-}
-
-cleanup_fw4_rules() {
-	cleanup_fw4_chain_rules input
-	cleanup_fw4_chain_rules forward
-	cleanup_fw4_chain_rules output
-	return 0
-}
-
 ensure_fw4_include_links() {
 	local chain link target cur
 	for chain in input forward output; do
@@ -855,6 +944,171 @@ write_fw4_include_files() {
 	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft"
 	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
 		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
+	return 0
+}
+
+remove_fw4_include_files() {
+	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft"
+	return 0
+}
+
+append_fw4_delete_handles() {
+	local chain="$1" out_batch="$2" h
+	nft list chain inet fw4 "$chain" >/dev/null 2>&1 || return 0
+	for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | \
+		awk '/prism_tun_accept/ { for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1) }'); do
+		case "$h" in
+			''|*[!0-9]*) continue ;;
+		esac
+		printf 'delete rule inet fw4 %s handle %s\n' "$chain" "$h" >> "$out_batch"
+	done
+	return 0
+}
+
+# Verify that inet fw4 {input,forward,output} already contain the exact expected
+# prism_tun_accept rules ahead of syn_flood / zone jumps / handle_reject,
+# accounting for nftables canonical hex mark formatting (e.g. 0x00000163).
+fw4_rules_are_synced() {
+	local eff_mode="${1:-$CFG_DATAPLANE_MODE}" want_hybrid=0
+	[ "$eff_mode" = "hybrid" ] && want_hybrid=1
+
+	local in_txt fwd_txt out_txt
+	in_txt="$(nft list chain inet fw4 input 2>/dev/null)" || return 1
+	fwd_txt="$(nft list chain inet fw4 forward 2>/dev/null)" || return 1
+	out_txt="$(nft list chain inet fw4 output 2>/dev/null)" || return 1
+
+	printf '%s\n' "$in_txt" | awk -v dev="$CFG_TUN_DEV" -v hyb="$want_hybrid" '
+		BEGIN { guard=0; bad=0; all=0; iif_ok=0; mark_ok=0; pat_iif="iifname \"" dev "\"" }
+		/jump syn_flood|jump handle_reject|jump input_/ { guard=1 }
+		/prism_tun_accept/ {
+			all++
+			if (guard) bad=1
+			if (index($0, pat_iif) > 0 && /accept/) iif_ok++
+			has_mark = 0
+			for (i = 1; i < NF; i++) {
+				if ($i == "mark" && $(i + 1) ~ /^0x0*163$/) has_mark = 1
+			}
+			if (has_mark && /accept/) mark_ok++
+		}
+		END {
+			if (bad || iif_ok != 1) exit 1
+			if (hyb == 1) exit !(all == 2 && mark_ok == 1)
+			exit !(all == 1 && mark_ok == 0)
+		}
+	' || return 1
+
+	printf '%s\n' "$fwd_txt" | awk -v dev="$CFG_TUN_DEV" '
+		BEGIN {
+			guard=0; bad=0; all=0
+			mss_in=0; mss_out=0; acc_in=0; acc_out=0
+			pat_in="iifname \"" dev "\""
+			pat_out="oifname \"" dev "\""
+		}
+		/ct state|jump forward_|jump handle_reject/ { guard=1 }
+		/prism_tun_accept/ {
+			all++
+			if (guard) bad=1
+			if (/maxseg size set rt mtu/) {
+				if (index($0, pat_in) > 0) {
+					if (acc_in > 0) bad=1
+					mss_in++
+				} else if (index($0, pat_out) > 0) {
+					if (acc_out > 0) bad=1
+					mss_out++
+				}
+			} else if (/accept/) {
+				if (index($0, pat_in) > 0) acc_in++
+				else if (index($0, pat_out) > 0) acc_out++
+			}
+		}
+		END {
+			exit !(bad == 0 && all == 4 && mss_in == 1 && mss_out == 1 && acc_in == 1 && acc_out == 1)
+		}
+	' || return 1
+
+	printf '%s\n' "$out_txt" | awk -v dev="$CFG_TUN_DEV" '
+		BEGIN { guard=0; bad=0; all=0; oif_ok=0; pat_out="oifname \"" dev "\"" }
+		/jump output_|jump handle_reject/ { guard=1 }
+		/prism_tun_accept/ {
+			all++
+			if (guard) bad=1
+			if (index($0, pat_out) > 0 && /accept/) oif_ok++
+		}
+		END {
+			exit !(bad == 0 && all == 1 && oif_ok == 1)
+		}
+	' || return 1
+
+	return 0
+}
+
+# Must be invoked under with_fw4_lock.
+reconcile_fw4_rules() {
+	local eff_mode="${1:-$CFG_DATAPLANE_MODE}" batch_file="$RUNTIME_DIR/fw4-sync.$$.nft" nft_err=""
+	write_fw4_include_files "$eff_mode"
+
+	# If fw4 has not created table inet fw4 yet, staged fw4-*.nft files will be
+	# included natively as soon as fw4 starts.
+	if ! nft list chain inet fw4 input >/dev/null 2>&1 && \
+	   ! nft list chain inet fw4 forward >/dev/null 2>&1 && \
+	   ! nft list chain inet fw4 output >/dev/null 2>&1; then
+		return 0
+	fi
+
+	# Zero-disruption fast path when fw4 already loaded 95-prism.nft natively.
+	if fw4_rules_are_synced "$eff_mode"; then
+		return 0
+	fi
+
+	: > "$batch_file"
+	append_fw4_delete_handles input "$batch_file"
+	append_fw4_delete_handles forward "$batch_file"
+	append_fw4_delete_handles output "$batch_file"
+
+	if nft list chain inet fw4 input >/dev/null 2>&1; then
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf 'insert rule inet fw4 input meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX" >> "$batch_file"
+		fi
+		printf 'insert rule inet fw4 input iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" >> "$batch_file"
+	fi
+
+	if nft list chain inet fw4 forward >/dev/null 2>&1; then
+		cat >> "$batch_file" <<EOF
+insert rule inet fw4 forward oifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
+insert rule inet fw4 forward iifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
+insert rule inet fw4 forward oifname "${CFG_TUN_DEV}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"
+insert rule inet fw4 forward iifname "${CFG_TUN_DEV}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"
+EOF
+	fi
+
+	if nft list chain inet fw4 output >/dev/null 2>&1; then
+		printf 'insert rule inet fw4 output oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" >> "$batch_file"
+	fi
+
+	if [ -s "$batch_file" ]; then
+		if ! nft_err="$(nft -f "$batch_file" 2>&1)"; then
+			rm -f "$batch_file"
+			set_last_error "fw4 atomic reconcile failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
+			return 1
+		fi
+	fi
+	rm -f "$batch_file"
+	return 0
+}
+
+# Must be invoked under with_fw4_lock.
+teardown_fw4_rules() {
+	local batch_file="$RUNTIME_DIR/fw4-teardown.$$.nft"
+	mkdir -p "$RUNTIME_DIR"
+	remove_fw4_include_files
+	: > "$batch_file"
+	append_fw4_delete_handles input "$batch_file"
+	append_fw4_delete_handles forward "$batch_file"
+	append_fw4_delete_handles output "$batch_file"
+	if [ -s "$batch_file" ]; then
+		nft -f "$batch_file" >/dev/null 2>&1 || true
+	fi
+	rm -f "$batch_file"
 	return 0
 }
 
@@ -960,11 +1214,6 @@ emit_prism_nft_file() {
 	} > "$out_file"
 }
 
-remove_fw4_include_files() {
-	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft"
-	return 0
-}
-
 build_and_apply_firewall() {
 	load_uci_cfg
 	[ "$CFG_ENABLED" = "1" ] || return 0
@@ -977,6 +1226,7 @@ build_and_apply_firewall() {
 	[ -d "/sys/class/net/$CFG_TUN_DEV" ] || return 1
 
 	mkdir -p "$RUNTIME_DIR"
+	ensure_fw4_include_entry
 	local nft_file="$RUNTIME_DIR/prism.nft"
 	local lan_devs primary_lan tcp_ports="" udp_ports="" npu_ports="" lan_ips="" npu_ips="" macs=""
 	local npu_port_cnt=0 npu_ip_cnt=0
@@ -1068,41 +1318,7 @@ build_and_apply_firewall() {
 		return 1
 	fi
 
-	write_fw4_include_files "$eff_mode"
-	cleanup_fw4_rules
-	if nft list chain inet fw4 input >/dev/null 2>&1; then
-		local fw4_in_rules
-		fw4_in_rules="$(printf 'insert rule inet fw4 input iifname "%s" accept comment "prism_tun_accept"' "$CFG_TUN_DEV")"
-		if [ "$eff_mode" = "hybrid" ]; then
-			fw4_in_rules="${fw4_in_rules}
-$(printf 'insert rule inet fw4 input meta mark %s accept comment "prism_tun_accept"' "$TPROXY_FWMARK_HEX")"
-		fi
-		if ! nft_err="$(printf '%b\n' "$fw4_in_rules" | nft -f - 2>&1)"; then
-			set_last_error "fw4 input inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
-			return 1
-		fi
-	fi
-	if nft list chain inet fw4 forward >/dev/null 2>&1; then
-		if ! nft_err="$(nft -f - 2>&1 <<EOF
-insert rule inet fw4 forward oifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
-insert rule inet fw4 forward iifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
-insert rule inet fw4 forward oifname "${CFG_TUN_DEV}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"
-insert rule inet fw4 forward iifname "${CFG_TUN_DEV}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"
-EOF
-)"; then
-			set_last_error "fw4 forward inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
-			return 1
-		fi
-	fi
-	if nft list chain inet fw4 output >/dev/null 2>&1; then
-		if ! nft_err="$(nft -f - 2>&1 <<EOF
-insert rule inet fw4 output oifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
-EOF
-)"; then
-			set_last_error "fw4 output inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
-			return 1
-		fi
-	fi
+	with_fw4_lock reconcile_fw4_rules "$eff_mode" || return 1
 
 	if [ -f "$APPLIED_STATE_FILE" ]; then
 		local prev_tun="" prev_f4="" prev_f6=""
@@ -1117,7 +1333,12 @@ EOF
 		fi
 	fi
 
-	ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	local cur_flags cur_mtu
+	cur_flags="$(cat "/sys/class/net/$CFG_TUN_DEV/flags" 2>/dev/null || echo 0x0)"
+	cur_mtu="$(cat "/sys/class/net/$CFG_TUN_DEV/mtu" 2>/dev/null || echo 0)"
+	if [ $((cur_flags & 1)) -eq 0 ] || [ "$cur_mtu" != "$CFG_TUN_MTU" ]; then
+		ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	fi
 	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
 	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
 		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
@@ -1220,8 +1441,7 @@ EOF
 
 teardown_dataplane() {
 	load_uci_cfg
-	remove_fw4_include_files
-	cleanup_fw4_rules
+	with_fw4_lock teardown_fw4_rules || remove_fw4_include_files
 	nft delete table inet prism 2>/dev/null || true
 
 	if [ -f "$APPLIED_STATE_FILE" ]; then
@@ -1253,16 +1473,27 @@ teardown_dataplane() {
 	return 0
 }
 
-cmd_prepare() {
+prepare_locked() {
 	hydrate_reserved_mem
 	generate_runtime_yaml
 	if [ "$CFG_ENABLED" = "1" ]; then
 		if [ "$CFG_DNS_HIJACK" = "1" ]; then
-			check_flowproxy_conflict || return 1
+			if ! check_flowproxy_conflict; then
+				with_fw4_lock remove_fw4_include_files || remove_fw4_include_files
+				return 1
+			fi
 		fi
+		ensure_fw4_include_entry
+		with_fw4_lock write_fw4_include_files "$CFG_DATAPLANE_MODE" || return 1
 		sync_sub_cron auto
+	else
+		with_fw4_lock remove_fw4_include_files || remove_fw4_include_files
 	fi
 	return 0
+}
+
+cmd_prepare() {
+	with_lock prepare_locked
 }
 
 cmd_sync_cron() {
@@ -1270,25 +1501,65 @@ cmd_sync_cron() {
 	sync_sub_cron auto
 }
 
+is_tun_dataplane_ready() {
+	local pid="$1" lwait="${2:-0}" flags="0x0" addr4="" addr6=""
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+	[ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ] || return 1
+	flags="$(cat "/sys/class/net/$CFG_TUN_DEV/flags" 2>/dev/null || echo 0x0)"
+	[ $((flags & 1)) -ne 0 ] || return 1
+
+	addr4="$(ip -4 addr show dev "$CFG_TUN_DEV" 2>/dev/null || true)"
+	printf '%s\n' "$addr4" | grep -q 'inet ' || return 1
+
+	if [ "$CFG_IPV6" = "1" ] && [ "$CFG_OVERRIDE" = "1" ]; then
+		addr6="$(ip -6 addr show dev "$CFG_TUN_DEV" 2>/dev/null || true)"
+		printf '%s\n' "$addr6" | grep -q 'inet6 ' || return 1
+		if printf '%s\n' "$addr6" | grep -q 'tentative'; then
+			return 1
+		fi
+	fi
+
+	# For sing-tun system/mixed stack with generated config, wait up to ~3s (15 ticks)
+	# for local loopback TCP listeners (198.18.0.1 and fdfe:dcba:9876::1) to enter
+	# TCP_LISTEN (0A) so the very first redirected SYN never hits sk == NULL.
+	if [ "$CFG_OVERRIDE" = "1" ] && [ "$lwait" -lt 15 ]; then
+		case "$CFG_TUN_STACK" in
+			system|mixed)
+				if [ -r /proc/net/tcp ]; then
+					awk 'NR>1 && $4=="0A" && ($2 ~ /^(010012C6|C6120001):/) { found=1; exit } END { exit (found ? 0 : 1) }' /proc/net/tcp 2>/dev/null || return 1
+				fi
+				if [ "$CFG_IPV6" = "1" ] && [ -r /proc/net/tcp6 ]; then
+					awk 'NR>1 && $4=="0A" && (toupper($2) ~ /^(BADCFEFD000076980000000001000000|FDFEDCBA987600000000000000000001):/) { found=1; exit } END { exit (found ? 0 : 1) }' /proc/net/tcp6 2>/dev/null || return 1
+				fi
+				;;
+		esac
+	fi
+
+	return 0
+}
+
+cleanup_postup_pid() {
+	if [ -f "$POSTUP_PID_FILE" ] && [ "$(cat "$POSTUP_PID_FILE" 2>/dev/null || true)" = "$$" ]; then
+		rm -f "$POSTUP_PID_FILE" 2>/dev/null || true
+	fi
+}
+
 cmd_post_up() {
-	mkdir -p /var/lock "$RUNTIME_DIR"
+	mkdir -p "$(dirname "$POSTUP_LOCK_FILE")" "$RUNTIME_DIR"
 	exec 9>"$POSTUP_LOCK_FILE" && flock -n 9 || exit 0
+	printf '%s\n' "$$" > "$POSTUP_PID_FILE" 2>/dev/null || true
+	trap 'cleanup_postup_pid' EXIT INT TERM
+
 	load_uci_cfg
-	local i=0 pid="" idx1="" idx2="" seen_pid=0 fw_tries=0
+	local ticks=0 lwait=0 pid="" idx="" seen_pid=0 fw_tries=0
 	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
-	while [ "$i" -lt 120 ]; do
+	while [ "$ticks" -lt 600 ]; do
 		pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
 		[ -n "$pid" ] && seen_pid=1
 		if [ -n "$pid" ] && [ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ]; then
-			idx1="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
-			if [ "$i" -eq 0 ]; then
-				sleep 1
-				idx2="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
-			else
-				idx2="$idx1"
-			fi
-			if [ -n "$idx1" ] && [ "$idx1" = "$idx2" ] && kill -0 "$pid" 2>/dev/null; then
-				log_msg "post-up: detected $CFG_TUN_DEV (ifindex=$idx2, pid=$pid) after ${i}s, applying FW4 & NPU rules"
+			if is_tun_dataplane_ready "$pid" "$lwait"; then
+				idx="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
+				log_msg "post-up: detected ready $CFG_TUN_DEV (ifindex=${idx:-?}, pid=$pid, ticks=$ticks), applying FW4 & NPU rules"
 				if with_lock build_and_apply_firewall; then
 					flush_reserved_mem >/dev/null 2>&1 || true
 					return 0
@@ -1297,17 +1568,79 @@ cmd_post_up() {
 				if [ "$fw_tries" -ge 3 ]; then
 					return 1
 				fi
+			else
+				lwait=$((lwait + 1))
 			fi
+		else
+			lwait=0
 		fi
-		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((i % 10)) -eq 5 ]; } || [ "$i" -ge 20 ]; }; then
+		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((ticks % 25)) -eq 15 ]; } || [ "$ticks" -ge 100 ]; }; then
 			set_last_error "mihomo core exited before creating $CFG_TUN_DEV (check logs for YAML/GeoIP/TUN error)"
 			return 1
 		fi
-		sleep 1
-		i=$((i + 1))
+		short_sleep
+		ticks=$((ticks + 1))
 	done
 	set_last_error "timeout (120s) waiting for TUN $CFG_TUN_DEV (core may be blocked downloading GeoIP/rules or TUN creation failed)"
 	return 1
+}
+
+do_fw_heal_once() {
+	load_uci_cfg
+	if [ "$CFG_ENABLED" != "1" ]; then
+		return 0
+	fi
+
+	local eff_mode="$CFG_DATAPLANE_MODE"
+	if [ -f "$APPLIED_STATE_FILE" ]; then
+		local st_mode
+		st_mode="$(sed -n 's/^dataplane=//p' "$APPLIED_STATE_FILE" 2>/dev/null | head -n 1)"
+		case "$st_mode" in
+			tun|hybrid) eff_mode="$st_mode" ;;
+		esac
+	fi
+
+	ensure_fw4_include_entry
+	with_fw4_lock write_fw4_include_files "$eff_mode" || true
+
+	local pid=""
+	pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+	if [ -z "$pid" ] || [ ! -d "/sys/class/net/$CFG_TUN_DEV" ]; then
+		return 0
+	fi
+
+	if ! nft_table_exists prism || \
+	   ! ip rule list 2>/dev/null | grep -Eq "lookup $RT_TABLE|pref $RT_PREF" || \
+	   ! ip route show table "$RT_TABLE" 2>/dev/null | grep -q "dev $CFG_TUN_DEV"; then
+		build_and_apply_firewall >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	with_fw4_lock reconcile_fw4_rules "$eff_mode" >/dev/null 2>&1 || true
+	return 0
+}
+
+# Two-slot coalescing queue (FD 5 = single waiter slot, FD 6 = active runner):
+# guarantees at most 1 running + 1 queued worker with zero lost trailing wakeups
+# and zero fork storms during rapid wan/wan_6/Wi-Fi fw4 reloads.
+cmd_fw_heal() {
+	mkdir -p "$(dirname "$FWH_WAIT_LOCK_FILE")" "$RUNTIME_DIR"
+	exec 5>"$FWH_WAIT_LOCK_FILE"
+	flock -n 5 || {
+		exec 5>&- 2>/dev/null || true
+		return 0
+	}
+	exec 6>"$FWH_RUN_LOCK_FILE"
+	flock 6
+	flock -u 5 2>/dev/null || true
+	exec 5>&- 2>/dev/null || true
+
+	with_lock do_fw_heal_once
+	local rc=$?
+
+	flock -u 6 2>/dev/null || true
+	exec 6>&- 2>/dev/null || true
+	return "$rc"
 }
 
 cmd_update_sub() {
@@ -1473,28 +1806,40 @@ cmd_update_chnroute() {
 }
 
 cmd_update_geodata() {
+	local req_mode="${1:-}"
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/geodata"
-	local gh_pfx="" mmdb_url geoip_url geosite_url
+	local gh_pfx="" mmdb_url geosite_url
 	if [ -n "$CFG_GH_PROXY" ]; then
 		gh_pfx="${CFG_GH_PROXY%/}/"
 		mmdb_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.metadb"
-		geoip_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
 		geosite_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
 	else
 		mmdb_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.metadb"
-		geoip_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
 		geosite_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
 	fi
 
+	# Always remove legacy redundant geoip.dat/GeoIP.dat and old geoip-lite.metadb name
+	rm -f "$CFG_STORAGE/geodata/geoip.dat" "$CFG_STORAGE/geodata/GeoIP.dat" \
+		"$CFG_STORAGE/geodata/geoip-lite.metadb" \
+		"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
+
+	local items="geoip.metadb|$mmdb_url"
+	if [ "$req_mode" = "all" ] || profile_uses_geosite "$CFG_PROFILE"; then
+		items="$items GeoSite.dat|$geosite_url"
+	fi
+
 	local item name url tmp ok_cnt=0 fail_list=""
-	for item in "geoip-lite.metadb|$mmdb_url" "geoip.dat|$geoip_url" "geosite.dat|$geosite_url"; do
+	for item in $items; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
 		if fetch_url "$url" "$tmp" "prism-geodata/1.0" 2>/dev/null && [ "$(file_size_bytes "$tmp")" -gt 4096 ]; then
 			mv -f "$tmp" "$CFG_STORAGE/geodata/$name"
 			ln -sfn "$CFG_STORAGE/geodata/$name" "$RUNTIME_DIR/$name"
+			if [ "$name" = "GeoSite.dat" ]; then
+				rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
+			fi
 			ok_cnt=$((ok_cnt + 1))
 		else
 			rm -f "$tmp"
@@ -1506,7 +1851,7 @@ cmd_update_geodata() {
 		json_error "failed to download geodata files (${fail_list:-network error})"
 		return 1
 	fi
-	log_msg "updated geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
+	log_msg "updated slim geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
 	json_init
 	json_add_boolean ok 1
 	json_add_int updated "$ok_cnt"
@@ -2297,50 +2642,113 @@ cmd_download_core_status() {
 	cat "$CORE_DL_STATUS_FILE"
 }
 
+extract_ui_archive() {
+	local arc="$1" ui_type="$2" dst_ui="$3"
+	local tmp_dir="$RUNTIME_DIR/ui_extract.$$" src_dir="" cand=""
+	rm -rf "$tmp_dir"
+	mkdir -p "$tmp_dir"
+
+	case "$ui_type" in
+		zashboard)
+			if ! command -v unzip >/dev/null 2>&1; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="unzip not installed for Zashboard .zip; switch UI type to MetaCubeXD (.tgz) or restart Prism so Mihomo auto-extracts dist-no-fonts.zip"
+				return 1
+			fi
+			if ! unzip -qo "$arc" -d "$tmp_dir" 2>/dev/null; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="unzip failed for Zashboard archive"
+				return 1
+			fi
+			;;
+		*)
+			if ! tar -xzf "$arc" -C "$tmp_dir" 2>/dev/null; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="tar -xzf failed for MetaCubeXD archive"
+				return 1
+			fi
+			;;
+	esac
+
+	if [ -f "$tmp_dir/index.html" ]; then
+		src_dir="$tmp_dir"
+	elif [ -f "$tmp_dir/dist/index.html" ]; then
+		src_dir="$tmp_dir/dist"
+	elif [ -f "$tmp_dir/metacubexd-gh-pages/index.html" ]; then
+		src_dir="$tmp_dir/metacubexd-gh-pages"
+	else
+		for cand in "$tmp_dir"/*/index.html; do
+			if [ -f "$cand" ]; then
+				src_dir="$(dirname "$cand")"
+				break
+			fi
+		done
+	fi
+
+	if [ -z "$src_dir" ] || [ ! -f "$src_dir/index.html" ]; then
+		rm -rf "$tmp_dir"
+		UI_EXTRACT_ERR="extracted archive missing index.html"
+		return 1
+	fi
+
+	strip_ui_fonts "$src_dir"
+	rm -rf "$dst_ui"
+	mkdir -p "$dst_ui"
+	cp -r "$src_dir"/. "$dst_ui/" || {
+		rm -rf "$tmp_dir"
+		UI_EXTRACT_ERR="failed to copy extracted UI files"
+		return 1
+	}
+	rm -rf "$tmp_dir"
+	return 0
+}
+
 cmd_download_ui() {
+	local req_ui_type="${1:-}" req_proxy="${2:-}"
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/ui"
-	local base_url="https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
-	local dl_url="$base_url"
-	if [ -n "$CFG_GH_PROXY" ]; then
-		dl_url="${CFG_GH_PROXY%/}/${base_url}"
+
+	local ui_type="${req_ui_type:-$CFG_UI_TYPE}"
+	case "$ui_type" in
+		zashboard) ;;
+		*) ui_type="metacubexd" ;;
+	esac
+	local use_proxy="$CFG_GH_PROXY"
+	if [ -n "$req_proxy" ]; then
+		use_proxy="$(normalize_github_proxy "$req_proxy" 2>/dev/null || printf '%s' "$req_proxy")"
 	fi
-	local tmp_zip="$RUNTIME_DIR/ui.zip.$$" tmp_dir="$RUNTIME_DIR/ui_extract.$$"
-	rm -rf "$tmp_zip" "$tmp_dir"
-	if ! fetch_url "$dl_url" "$tmp_zip" "prism-ui/1.0" 2>/dev/null; then
-		rm -f "$tmp_zip"
-		json_error "failed to download MetaCubeXD UI archive (try configuring GitHub proxy)"
+
+	if [ "$ui_type" = "zashboard" ] && ! command -v unzip >/dev/null 2>&1; then
+		json_error "unzip not installed for Zashboard .zip; switch UI type to MetaCubeXD (.tgz, no unzip needed) or restart Prism so Mihomo extracts dist-no-fonts.zip automatically"
 		return 1
 	fi
-	mkdir -p "$tmp_dir"
-	if command -v unzip >/dev/null 2>&1; then
-		unzip -qo "$tmp_zip" -d "$tmp_dir" 2>/dev/null || {
-			rm -rf "$tmp_zip" "$tmp_dir"
-			json_error "unzip failed"
-			return 1
-		}
-	else
-		rm -rf "$tmp_zip" "$tmp_dir"
-		json_error "unzip not installed; restart Prism so Mihomo extracts UI automatically or use online dashboard"
+
+	local dl_url tmp_arc ext="tgz" ui_label="MetaCubeXD"
+	if [ "$ui_type" = "zashboard" ]; then
+		ext="zip"
+		ui_label="Zashboard"
+	fi
+	dl_url="$(resolve_ui_url "$ui_type" "$use_proxy")"
+	tmp_arc="$RUNTIME_DIR/ui.${ext}.$$"
+	rm -f "$tmp_arc"
+	if ! fetch_url "$dl_url" "$tmp_arc" "prism-ui/1.0" 2>/dev/null; then
+		rm -f "$tmp_arc"
+		json_error "failed to download ${ui_label} UI archive (try configuring GitHub proxy)"
 		return 1
 	fi
-	rm -f "$tmp_zip"
-	local src_dir="$tmp_dir"
-	if [ -d "$tmp_dir/metacubexd-gh-pages" ]; then
-		src_dir="$tmp_dir/metacubexd-gh-pages"
-	fi
-	if [ ! -f "$src_dir/index.html" ]; then
-		rm -rf "$tmp_dir"
-		json_error "extracted archive missing index.html"
+
+	UI_EXTRACT_ERR=""
+	if ! extract_ui_archive "$tmp_arc" "$ui_type" "$CFG_STORAGE/ui"; then
+		rm -f "$tmp_arc"
+		json_error "${UI_EXTRACT_ERR:-UI extraction failed}"
 		return 1
 	fi
-	rm -rf "$CFG_STORAGE/ui"/*
-	cp -r "$src_dir"/* "$CFG_STORAGE/ui/"
-	rm -rf "$tmp_dir"
+	rm -f "$tmp_arc"
 	ln -sfn "$CFG_STORAGE/ui" "$RUNTIME_DIR/ui"
-	log_msg "installed MetaCubeXD control panel UI to $CFG_STORAGE/ui"
+	log_msg "installed slim ${ui_label} control panel UI to $CFG_STORAGE/ui"
 	json_init
 	json_add_boolean ok 1
+	json_add_string ui_type "$ui_type"
 	json_add_string path "$CFG_STORAGE/ui"
 	json_dump
 	echo ""
@@ -2388,6 +2796,9 @@ cmd_diag() {
 	local frags=""
 	frags="$(ls -1 "$RUNTIME_DIR"/fw4-*.nft 2>/dev/null | tr '\n' ' ' || true)"
 	printf 'fw4 include fragments: %s\n' "${frags:-(none)}"
+	printf 'fw4 UCI include: %s (compatible=%s)\n' \
+		"$(uci -q get firewall.prism.path 2>/dev/null || echo '(missing)')" \
+		"$(uci -q get firewall.prism.fw4_compatible 2>/dev/null || echo '-')"
 	printf '\n--- NPU TUN Status ---\n'
 	npu_tun_read || echo '(unavailable)'
 	printf '\n--- Runtime Directory (%s) ---\n' "$RUNTIME_DIR"
@@ -2423,13 +2834,17 @@ cmd_status() {
 	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 geodata_bytes=0 gf
 	[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && cn4_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv4.txt" | tr -d ' ')"
 	[ -s "$CFG_STORAGE/cn_ipv6.txt" ] && cn6_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv6.txt" | tr -d ' ')"
-	if [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || [ -s "$RUNTIME_DIR/geoip-lite.metadb" ]; then
+	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || \
+	   [ -s "$CFG_STORAGE/geodata/geoip.db" ] || [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ] || \
+	   [ -s "$RUNTIME_DIR/geoip.metadb" ] || [ -s "$RUNTIME_DIR/Country.mmdb" ]; then
 		mmdb_ok=1
 	fi
-	if [ -s "$CFG_STORAGE/geodata/geoip.dat" ] || [ -s "$RUNTIME_DIR/geoip.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoIP.dat" ] || [ -s "$CFG_STORAGE/geodata/geoip.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoIP.dat" ] || [ -s "$RUNTIME_DIR/geoip.dat" ]; then
 		geoip_ok=1
 	fi
-	if [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ] || [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		geosite_ok=1
 	fi
 	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
@@ -2452,6 +2867,7 @@ cmd_status() {
 	json_add_boolean nft_active "$nft_active"
 	json_add_boolean ctrl_listening "$ctrl_up"
 	json_add_boolean ui_installed "$ui_ok"
+	json_add_string ui_type "$CFG_UI_TYPE"
 	json_add_boolean geodata_mmdb "$mmdb_ok"
 	json_add_boolean geodata_geoip "$geoip_ok"
 	json_add_boolean geodata_geosite "$geosite_ok"
@@ -2490,24 +2906,25 @@ case "${1:-status}" in
 	sync-cron) cmd_sync_cron ;;
 	post-up) cmd_post_up ;;
 	fw-reload) with_lock build_and_apply_firewall ;;
+	fw-heal) cmd_fw_heal ;;
 	down) with_lock teardown_dataplane ;;
 	flush-mem) flush_reserved_mem ;;
 	update-sub) cmd_update_sub ;;
 	apply-profile) cmd_apply_profile "${2:-}" "${3:-}" "${4:-0}" ;;
 	validate-profile) cmd_validate_profile "${2:-}" ;;
 	update-chnroute) cmd_update_chnroute ;;
-	update-geodata) cmd_update_geodata ;;
+	update-geodata) cmd_update_geodata "${2:-}" ;;
 	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
 	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-status) cmd_download_core_status ;;
 	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" ;;
-	download-ui) cmd_download_ui ;;
+	download-ui) cmd_download_ui "${2:-}" "${3:-}" ;;
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)
-		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
+		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|fw-heal|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
 		exit 2
 		;;
 esac
